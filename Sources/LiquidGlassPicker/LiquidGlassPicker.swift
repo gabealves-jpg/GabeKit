@@ -1,5 +1,11 @@
 import SwiftUI
+#if canImport(UIKit)
 import UIKit
+private typealias PlatformFont = UIFont
+#elseif canImport(AppKit)
+import AppKit
+private typealias PlatformFont = NSFont
+#endif
 
 /// Seletor numa cápsula de Liquid Glass, com a opção escolhida num chip do
 /// accent. Tem dois modos, e o modo é obrigatório porque cada um só serve
@@ -44,11 +50,30 @@ public struct LiquidGlassPicker<Value: Hashable>: View {
         case scrollable
     }
 
+    public enum Size: Sendable {
+        /// 44 pt de altura, texto de 15 pt: para o toque (iPhone, iPad).
+        case regular
+        /// 32 pt de altura, texto de 13 pt: para o ponteiro (Mac).
+        case compact
+    }
+
+    public enum Track: Sendable {
+        /// Cápsula de Liquid Glass: o seletor sobre o conteúdo da tela.
+        case glass
+        /// Calha discreta, sem vidro: o seletor sobre uma superfície que já
+        /// é vidro (painel, inspector, sheet). Vidro sobre vidro desenha um
+        /// aro claro em volta do chip, um contorno dentro do outro.
+        case recessed
+    }
+
     private let title: String
     @Binding private var selection: Value
     private let options: [Option]
     private let mode: Mode
+    private let size: Size
+    private let track: Track
     private let accent: Color
+    private let selectedColor: Color
     private let unselectedColor: Color
     private let prefersReducedVisualEffects: Bool
     private let prefersReducedMotion: Bool?
@@ -62,21 +87,25 @@ public struct LiquidGlassPicker<Value: Hashable>: View {
     /// abraçar as opções quando elas cabem.
     @State private var scrollableContentWidth: CGFloat?
 
-    private static var controlHeight: CGFloat { 44 }
-    private static var chipHeight: CGFloat { 36 }
-    private static var inset: CGFloat { 4 }
-    private static var chipSpacing: CGFloat { 4 }
-    private static var chipPadding: CGFloat { 14 }
-    private static var selectedChipPadding: CGFloat { 28 }
-    private static var scrollableChipPadding: CGFloat { 16 }
-    private static var font: UIFont { .systemFont(ofSize: 15, weight: .semibold) }
+    private var metrics: LiquidGlassPickerMetrics {
+        switch size {
+        case .regular: .regular
+        case .compact: .compact
+        }
+    }
+
     private static var animation: Animation { .spring(response: 0.34, dampingFraction: 0.84) }
 
     /// - Parameters:
     ///   - title: rótulo de acessibilidade do controle.
     ///   - mode: `.fixed` para listas curtas e fechadas; `.scrolling` para
     ///     sequências contínuas (veja a documentação do tipo).
-    ///   - accent: cor do chip escolhido (o texto dele é branco).
+    ///   - size: `.regular` para o toque, `.compact` para o ponteiro.
+    ///   - track: `.glass` sobre o conteúdo da tela; `.recessed` quando o
+    ///     seletor já está sobre vidro.
+    ///   - accent: cor do chip escolhido.
+    ///   - selectedColor: cor do texto no chip escolhido (branco por
+    ///     padrão; mude quando o accent for claro).
     ///   - unselectedColor: cor do texto das outras opções.
     ///   - prefersReducedVisualEffects: troca o vidro por um fundo sólido.
     ///   - prefersReducedMotion: `nil` segue o ajuste de acessibilidade.
@@ -87,7 +116,10 @@ public struct LiquidGlassPicker<Value: Hashable>: View {
         selection: Binding<Value>,
         options: [Option],
         mode: Mode,
+        size: Size = .regular,
+        track: Track = .glass,
         accent: Color = .accentColor,
+        selectedColor: Color = .white,
         unselectedColor: Color = .secondary,
         prefersReducedVisualEffects: Bool = false,
         prefersReducedMotion: Bool? = nil,
@@ -98,7 +130,10 @@ public struct LiquidGlassPicker<Value: Hashable>: View {
         _selection = selection
         self.options = options
         self.mode = mode
+        self.size = size
+        self.track = track
         self.accent = accent
+        self.selectedColor = selectedColor
         self.unselectedColor = unselectedColor
         self.prefersReducedVisualEffects = prefersReducedVisualEffects
         self.prefersReducedMotion = prefersReducedMotion
@@ -130,7 +165,7 @@ public struct LiquidGlassPicker<Value: Hashable>: View {
                 scrollableBody
             }
         }
-        .frame(height: Self.controlHeight)
+        .frame(height: metrics.controlHeight)
         .sensoryFeedback(.selection, trigger: selection) { _, _ in hapticFeedback }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(title)
@@ -140,14 +175,28 @@ public struct LiquidGlassPicker<Value: Hashable>: View {
 
     private var fixedBody: some View {
         let selectedIndex = selectedIndex
+        let metrics = metrics
         return HStack(spacing: 0) {
             ForEach(options.indices, id: \.self) { index in
-                chip(options[index], isSelected: index == selectedIndex, fillsWidth: true)
+                chip(options[index], isSelected: index == selectedIndex, fillsWidth: true, drawsSelection: false)
             }
         }
-        .padding(.horizontal, Self.inset)
+        // Um chip só, que se desloca. Um chip criado na opção escolhida e
+        // desfeito na anterior (matchedGeometryEffect) ficava nas duas por
+        // um instante e atravessava o trajeto meio apagado.
+        .background {
+            GeometryReader { proxy in
+                let width = proxy.size.width / CGFloat(max(options.count, 1))
+                Capsule(style: .continuous)
+                    .fill(accent)
+                    .frame(width: width, height: metrics.chipHeight)
+                    .offset(x: CGFloat(selectedIndex) * width)
+                    .animation(reducesMotion ? nil : Self.animation, value: selectedIndex)
+            }
+        }
+        .padding(.horizontal, metrics.inset)
         .frame(maxWidth: .infinity)
-        .frame(height: Self.controlHeight)
+        .frame(height: metrics.controlHeight)
         .background { background }
     }
 
@@ -156,20 +205,20 @@ public struct LiquidGlassPicker<Value: Hashable>: View {
     private var scrollingBody: some View {
         let selectedIndex = selectedIndex
         let widths = options.indices.map { index in
-            let textWidth = (options[index].label as NSString).size(withAttributes: [.font: Self.font]).width
-            return ceil(textWidth) + 2 * (index == selectedIndex ? Self.selectedChipPadding : Self.chipPadding)
+            let textWidth = (options[index].label as NSString).size(withAttributes: [.font: metrics.platformFont]).width
+            return ceil(textWidth) + 2 * (index == selectedIndex ? metrics.selectedChipPadding : metrics.chipPadding)
         }
         let offsets = LiquidGlassPickerLayout.centeredOffsets(
             widths: widths,
             selectedIndex: selectedIndex,
-            spacing: Self.chipSpacing
+            spacing: metrics.chipSpacing
         )
 
         return GeometryReader { proxy in
             let expandedWidth = proxy.size.width
             let selectedWidth = widths.indices.contains(selectedIndex) ? widths[selectedIndex] : expandedWidth
             let targetWidth = isCollapsed
-                ? min(expandedWidth, selectedWidth + 2 * Self.inset)
+                ? min(expandedWidth, selectedWidth + 2 * metrics.inset)
                 : expandedWidth
 
             ZStack {
@@ -182,10 +231,10 @@ public struct LiquidGlassPicker<Value: Hashable>: View {
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .padding(.horizontal, Self.inset)
+                .padding(.horizontal, metrics.inset)
                 .clipShape(Capsule(style: .continuous))
             }
-            .frame(width: targetWidth, height: Self.controlHeight)
+            .frame(width: targetWidth, height: metrics.controlHeight)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .contentShape(Capsule(style: .continuous))
             .animation(reducesMotion ? nil : Self.animation, value: isCollapsed)
@@ -198,14 +247,14 @@ public struct LiquidGlassPicker<Value: Hashable>: View {
         let selectedIndex = selectedIndex
         return ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: Self.chipSpacing) {
+                HStack(spacing: metrics.chipSpacing) {
                     ForEach(options.indices, id: \.self) { index in
                         chip(options[index], isSelected: index == selectedIndex, fillsWidth: false)
                             .id(index)
                     }
                 }
-                .padding(.horizontal, Self.inset)
-                .frame(height: Self.controlHeight)
+                .padding(.horizontal, metrics.inset)
+                .frame(height: metrics.controlHeight)
                 .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
                     scrollableContentWidth = width
                 }
@@ -232,28 +281,49 @@ public struct LiquidGlassPicker<Value: Hashable>: View {
     private var background: some View {
         if prefersReducedVisualEffects {
             Capsule(style: .continuous)
-                .fill(Color(uiColor: .secondarySystemBackground))
+                .fill(Self.solidBackground)
                 .overlay {
                     Capsule(style: .continuous)
                         .stroke(Color.primary.opacity(0.08), lineWidth: 1)
                 }
         } else {
-            Capsule(style: .continuous)
-                .fill(.ultraThinMaterial)
-                .glassEffect(.regular, in: Capsule(style: .continuous))
-                .shadow(color: .black.opacity(colorScheme == .dark ? 0.22 : 0.10), radius: 8, y: 3)
+            switch track {
+            case .glass:
+                Capsule(style: .continuous)
+                    .fill(.ultraThinMaterial)
+                    .glassEffect(.regular, in: Capsule(style: .continuous))
+                    .shadow(color: .black.opacity(colorScheme == .dark ? 0.22 : 0.10), radius: 8, y: 3)
+            case .recessed:
+                Capsule(style: .continuous)
+                    .fill(Color.primary.opacity(0.1))
+            }
         }
     }
 
-    private func chipHorizontalPadding(isSelected: Bool, fillsWidth: Bool) -> CGFloat {
-        if fillsWidth { return 8 }
-        // Na fileira livre a largura não muda com a escolha: senão os chips
-        // vizinhos pulam a cada toque.
-        if case .scrollable = mode { return Self.scrollableChipPadding }
-        return isSelected ? Self.selectedChipPadding : Self.chipPadding
+    private static var solidBackground: Color {
+        #if canImport(UIKit)
+        Color(uiColor: .secondarySystemBackground)
+        #else
+        Color(nsColor: .controlBackgroundColor)
+        #endif
     }
 
-    private func chip(_ option: Option, isSelected: Bool, fillsWidth: Bool) -> some View {
+    private func chipHorizontalPadding(isSelected: Bool, fillsWidth: Bool) -> CGFloat {
+        if fillsWidth { return metrics.fillingChipPadding }
+        // Na fileira livre a largura não muda com a escolha: senão os chips
+        // vizinhos pulam a cada toque.
+        if case .scrollable = mode { return metrics.scrollableChipPadding }
+        return isSelected ? metrics.selectedChipPadding : metrics.chipPadding
+    }
+
+    /// - Parameter drawsSelection: `false` quando quem desenha o chip
+    ///   escolhido é a fileira (modo `.fixed`).
+    private func chip(
+        _ option: Option,
+        isSelected: Bool,
+        fillsWidth: Bool,
+        drawsSelection: Bool = true
+    ) -> some View {
         let isHidden = isCollapsed && !isSelected
         return Button {
             if case .scrolling(true, let onExpand) = mode {
@@ -267,16 +337,16 @@ public struct LiquidGlassPicker<Value: Hashable>: View {
             }
         } label: {
             Text(option.label)
-                .font(Font(Self.font))
-                .foregroundStyle(isSelected ? Color.white : unselectedColor)
+                .font(metrics.font)
+                .foregroundStyle(isSelected ? selectedColor : unselectedColor)
                 .lineLimit(1)
                 .minimumScaleFactor(0.82)
                 .allowsTightening(true)
                 .padding(.horizontal, chipHorizontalPadding(isSelected: isSelected, fillsWidth: fillsWidth))
                 .frame(maxWidth: fillsWidth ? .infinity : nil)
-                .frame(height: Self.chipHeight)
+                .frame(height: metrics.chipHeight)
                 .background {
-                    if isSelected {
+                    if isSelected, drawsSelection {
                         Capsule(style: .continuous)
                             .fill(accent)
                             .matchedGeometryEffect(id: "selected", in: selectionAnimation)
@@ -291,6 +361,34 @@ public struct LiquidGlassPicker<Value: Hashable>: View {
         .accessibilityHidden(isHidden)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
+}
+
+/// As medidas de cada tamanho. O `.compact` guarda as proporções do
+/// `.regular` na escala do ponteiro.
+private struct LiquidGlassPickerMetrics {
+    let controlHeight: CGFloat
+    let chipHeight: CGFloat
+    let inset: CGFloat
+    let chipSpacing: CGFloat
+    let chipPadding: CGFloat
+    let selectedChipPadding: CGFloat
+    let scrollableChipPadding: CGFloat
+    let fillingChipPadding: CGFloat
+    let fontSize: CGFloat
+
+    /// A mesma fonte nos dois mundos: a do SwiftUI desenha, a da
+    /// plataforma mede a largura dos chips.
+    var font: Font { .system(size: fontSize, weight: .semibold) }
+    var platformFont: PlatformFont { .systemFont(ofSize: fontSize, weight: .semibold) }
+
+    static let regular = LiquidGlassPickerMetrics(
+        controlHeight: 44, chipHeight: 36, inset: 4, chipSpacing: 4, chipPadding: 14,
+        selectedChipPadding: 28, scrollableChipPadding: 16, fillingChipPadding: 8, fontSize: 15
+    )
+    static let compact = LiquidGlassPickerMetrics(
+        controlHeight: 32, chipHeight: 26, inset: 3, chipSpacing: 3, chipPadding: 10,
+        selectedChipPadding: 20, scrollableChipPadding: 12, fillingChipPadding: 8, fontSize: 13
+    )
 }
 
 public enum LiquidGlassPickerLayout {
